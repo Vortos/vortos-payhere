@@ -67,6 +67,22 @@ final class PayHereInboxWorker
         }
 
         foreach ($this->claim($limit) as $row) {
+            // Already counted by the claim.
+            $attempts = (int) $row['attempts'];
+
+            if ($attempts > self::MAX_ATTEMPTS) {
+                // Every attempt was used and none of them finished: each one stopped the
+                // worker before it could record a result. Running it again would do the same.
+                $this->markDead((int) $row['id'], 'The worker stopped during every attempt; never finished.');
+                $dead++;
+                $this->logger->critical('PayHere notification stopped the worker on every attempt; dead-lettered, a payment may be unrecorded.', [
+                    'event_id' => $row['event_id'],
+                    'attempts' => $attempts - 1,
+                ]);
+
+                continue;
+            }
+
             try {
                 $payload = json_decode((string) $row['payload'], associative: true);
 
@@ -82,8 +98,6 @@ final class PayHereInboxWorker
                 $this->markProcessed((int) $row['id']);
                 $processed++;
             } catch (\Throwable $e) {
-                $attempts = (int) $row['attempts'] + 1;
-
                 if ($attempts >= self::MAX_ATTEMPTS) {
                     $this->markDead((int) $row['id'], $e->getMessage());
                     $dead++;
@@ -130,6 +144,13 @@ final class PayHereInboxWorker
      * transition commits with it. One statement, no explicit transaction to
      * leak, and a row is claimed by exactly one worker.
      *
+     * ── An attempt is counted when it starts ──────────────────────────────
+     * The claim adds one to `attempts`. Counted only on a caught failure, a
+     * notification that kills the worker outright (out of memory, a fatal
+     * error) never added up to anything and was retried forever without ever
+     * reaching dead. Counted here, a row that has used every attempt without
+     * finishing is dead-lettered at its next claim.
+     *
      * ── Recovering a worker that died mid-claim ───────────────────────────
      * A claimed row is parked with `next_attempt_at` a lease ahead. If the
      * worker never finishes — killed, OOM, deploy — the lease expires and the
@@ -145,6 +166,7 @@ final class PayHereInboxWorker
         return $this->connection->fetchAllAssociative(
             'UPDATE ' . $this->table . '
                 SET status = :processing,
+                    attempts = attempts + 1,
                     next_attempt_at = :lease
               WHERE id IN (
                     SELECT id
@@ -196,7 +218,7 @@ final class PayHereInboxWorker
     private function markDead(int $id, string $error): void
     {
         $this->connection->executeStatement(
-            'UPDATE ' . $this->table . ' SET status = :status, attempts = attempts + 1, last_error = :error WHERE id = :id',
+            'UPDATE ' . $this->table . ' SET status = :status, last_error = :error WHERE id = :id',
             ['status' => 'dead', 'error' => mb_substr($error, 0, 2_000), 'id' => $id],
         );
     }

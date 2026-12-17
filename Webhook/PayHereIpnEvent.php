@@ -6,6 +6,8 @@ namespace Vortos\PayHere\Webhook;
 
 use Vortos\PayHere\Enum\PayHereStatusCode;
 use Vortos\PayHere\Exception\PayHereException;
+use Vortos\Payments\Event\PaymentEvent;
+use Vortos\Payments\Event\PaymentEventKind;
 use Vortos\Payments\ValueObject\Money;
 use Vortos\Payments\Webhook\WebhookEvent;
 
@@ -95,6 +97,40 @@ final readonly class PayHereIpnEvent
             payload:          $this->raw,
             reference:        $this->orderId,
             gatewayReference: $this->paymentId,
+        );
+    }
+
+    /**
+     * This notification in the gateway-neutral shape.
+     *
+     * The order id is our checkout reference: it is signed, unlike custom_1 and custom_2,
+     * so it is the only field a reader may trust to say which payment this is.
+     *
+     * PayHere sends "0" as the payment id on a decline (there is no charge to name), so
+     * that is read as no transaction rather than as a transaction called "0".
+     *
+     * Status -3 covers both a refund and a dispute; PayHere does not tell them apart, and
+     * both mean the same thing for the books: the money has gone back.
+     */
+    public function toPaymentEvent(\DateTimeImmutable $receivedAt): PaymentEvent
+    {
+        return new PaymentEvent(
+            gateway:              'payhere',
+            kind:                 match ($this->statusCode) {
+                PayHereStatusCode::Success     => PaymentEventKind::Settled,
+                PayHereStatusCode::Pending     => PaymentEventKind::Pending,
+                PayHereStatusCode::Cancelled   => PaymentEventKind::Cancelled,
+                PayHereStatusCode::Failed      => PaymentEventKind::Failed,
+                PayHereStatusCode::ChargedBack => PaymentEventKind::ChargedBack,
+            },
+            reference:            $this->orderId !== '' ? $this->orderId : null,
+            gatewayTransactionId: $this->paymentId !== null && $this->paymentId !== '0' ? $this->paymentId : null,
+            amount:               $this->amount,
+            // PayHere names no refund: the payment id is all a reversal carries.
+            gatewayRefundId:      null,
+            // PayHere does not timestamp its notifications.
+            occurredAt:           $receivedAt,
+            message:              $this->statusMessage,
         );
     }
 

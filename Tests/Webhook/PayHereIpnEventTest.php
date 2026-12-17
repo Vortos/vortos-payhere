@@ -10,6 +10,7 @@ use Vortos\PayHere\Enum\PayHereStatusCode;
 use Vortos\PayHere\Exception\PayHereException;
 use Vortos\PayHere\Webhook\PayHereIpnEvent;
 use Vortos\Payments\Enum\TransactionStatus;
+use Vortos\Payments\Event\PaymentEventKind;
 
 final class PayHereIpnEventTest extends TestCase
 {
@@ -43,6 +44,41 @@ final class PayHereIpnEventTest extends TestCase
         // for a reversal is ours, and filing it as an ordinary refund hides
         // that from everyone who later reads the ledger.
         yield 'charged back' => ['-3', TransactionStatus::ChargedBack];
+    }
+
+    #[DataProvider('neutralKinds')]
+    public function testEachStatusCodeBecomesItsNeutralKind(string $code, PaymentEventKind $expected): void
+    {
+        $at    = new \DateTimeImmutable('2026-12-17 10:00:00');
+        $event = PayHereIpnEvent::fromVerifiedFields(['status_code' => $code] + $this->fields())->toPaymentEvent($at);
+
+        self::assertSame($expected, $event->kind);
+        self::assertSame('payhere', $event->gateway);
+        self::assertSame('reg-1', $event->reference, 'The signed order id is the reference, never custom_1.');
+        self::assertSame('320027039', $event->gatewayTransactionId);
+        self::assertSame(600_000, $event->amount->minorUnits);
+        self::assertSame('LKR', $event->amount->currency->code);
+        self::assertSame($at, $event->occurredAt);
+    }
+
+    /** @return iterable<string, array{string, PaymentEventKind}> */
+    public static function neutralKinds(): iterable
+    {
+        yield 'success'      => ['2', PaymentEventKind::Settled];
+        yield 'pending'      => ['0', PaymentEventKind::Pending];
+        yield 'cancelled'    => ['-1', PaymentEventKind::Cancelled];
+        yield 'failed'       => ['-2', PaymentEventKind::Failed];
+        yield 'charged back' => ['-3', PaymentEventKind::ChargedBack];
+    }
+
+    public function testADeclineNamesNoTransaction(): void
+    {
+        // PayHere sends payment_id "0" when there is no charge to name.
+        $event = PayHereIpnEvent::fromVerifiedFields(['status_code' => '-2', 'payment_id' => '0'] + $this->fields())
+            ->toPaymentEvent(new \DateTimeImmutable());
+
+        self::assertNull($event->gatewayTransactionId);
+        self::assertSame('reg-1', $event->reference);
     }
 
     /**
