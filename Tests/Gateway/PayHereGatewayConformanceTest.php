@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Vortos\PayHere\Tests\Gateway;
 
+use Vortos\Payments\Enum\PaymentEnvironment;
 use Vortos\PayHere\Api\PayHereApiClient;
 use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
 use Vortos\PayHere\Checkout\PayHereSigner;
@@ -61,7 +62,13 @@ final class PayHereGatewayConformanceTest extends GatewayConformanceTestCase
                 appSecret: 'secret_test',
                 breaker:   new PayHereCircuitBreaker(),
             ),
+            mode: PayHereMode::Sandbox,
         );
+    }
+
+    protected function configuredEnvironment(): PaymentEnvironment
+    {
+        return PaymentEnvironment::Test;
     }
 
     protected function chargeRequestIn(Currency $currency): ChargeRequest

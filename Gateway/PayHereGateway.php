@@ -7,6 +7,7 @@ namespace Vortos\PayHere\Gateway;
 use Vortos\PayHere\Api\PayHereApiClient;
 use Vortos\PayHere\Checkout\PayHereAmountFormatter;
 use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
+use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Enum\PayHereStatusCode;
 use Vortos\PayHere\Exception\MissingPayerDetailsException;
 use Vortos\PayHere\Exception\PayHereApiException;
@@ -14,6 +15,7 @@ use Vortos\PayHere\Exception\PayHereException;
 use Vortos\PayHere\Exception\PayHereUnavailableException;
 use Vortos\Payments\Contract\GatewayInterface;
 use Vortos\Payments\Enum\CheckoutMode;
+use Vortos\Payments\Enum\PaymentEnvironment;
 use Vortos\Payments\Enum\TransactionStatus;
 use Vortos\Payments\Exception\ChargeRejectedException;
 use Vortos\Payments\Exception\CurrencyNotSupportedException;
@@ -69,6 +71,8 @@ final class PayHereGateway implements GatewayInterface
     public function __construct(
         private readonly PayHereCheckoutBuilder $checkout,
         private readonly PayHereApiClient       $api,
+        /** Which merchant account this gateway talks to; every charge it opens belongs to it. */
+        private readonly PayHereMode            $mode,
     ) {}
 
     public function id(): string
@@ -126,6 +130,7 @@ final class PayHereGateway implements GatewayInterface
             gatewayReference: $request->reference,
             total:            $request->total,
             checkout:         $instruction,
+            environment:      $this->mode->isLive() ? PaymentEnvironment::Live : PaymentEnvironment::Test,
         );
     }
 

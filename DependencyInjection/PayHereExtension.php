@@ -126,6 +126,7 @@ final class PayHereExtension extends Extension
             ->setArguments([
                 '$checkout' => new Reference(PayHereCheckoutBuilder::class),
                 '$api'      => new Reference(PayHereApiClient::class),
+                '$mode'     => $mode,
             ])
             ->setShared(true)
             ->setPublic(false);
