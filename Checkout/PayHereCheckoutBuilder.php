@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace Vortos\PayHere\Checkout;
 
-use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Exception\MissingPayerDetailsException;
+use Vortos\PayHere\Merchant\PayHereMerchant;
 use Vortos\Payments\ValueObject\ChargeRequest;
 use Vortos\Payments\ValueObject\CheckoutInstruction;
 
@@ -37,9 +37,6 @@ final class PayHereCheckoutBuilder
     ];
 
     public function __construct(
-        private readonly PayHereMode   $mode,
-        private readonly string        $merchantId,
-        private readonly PayHereSigner $signer,
         /**
          * Absolute, publicly reachable URL of our IPN endpoint.
          *
@@ -47,7 +44,7 @@ final class PayHereCheckoutBuilder
          * same for every payment, and letting a caller supply it would make
          * "where settlement is reported" something a bug could redirect.
          */
-        private readonly string        $notifyUrl,
+        private readonly string $notifyUrl,
     ) {
         if (!str_starts_with($notifyUrl, 'https://')) {
             throw new \InvalidArgumentException(sprintf(
@@ -57,7 +54,8 @@ final class PayHereCheckoutBuilder
         }
     }
 
-    public function build(ChargeRequest $request): CheckoutInstruction
+    /** The signed checkout for this charge, on this merchant account: its id on the form, its secret in the hash. */
+    public function build(ChargeRequest $request, PayHereMerchant $merchant): CheckoutInstruction
     {
         if ($request->returnUrl === null || $request->cancelUrl === null) {
             throw new \InvalidArgumentException(
@@ -75,7 +73,7 @@ final class PayHereCheckoutBuilder
         $currency = $request->currency()->code;
 
         $fields = [
-            'merchant_id' => $this->merchantId,
+            'merchant_id' => $merchant->merchantId,
             'return_url'  => $request->returnUrl,
             'cancel_url'  => $request->cancelUrl,
             // Where settlement is actually learned. The return URL carries no
@@ -94,7 +92,7 @@ final class PayHereCheckoutBuilder
             'city'        => (string) $request->payer->city,
             'country'     => (string) $request->payer->countryCode,
             // Signed over the formatted amount string, not the number.
-            'hash'        => $this->signer->checkoutHash($this->merchantId, $request->reference, $amount, $currency),
+            'hash'        => PayHereSigner::forMerchant($merchant)->checkoutHash($merchant->merchantId, $request->reference, $amount, $currency),
         ];
 
         // PayHere echoes custom_1/custom_2 on the notification untouched. They
@@ -107,7 +105,7 @@ final class PayHereCheckoutBuilder
             }
         }
 
-        return CheckoutInstruction::redirect($this->mode->checkoutUrl(), $fields);
+        return CheckoutInstruction::redirect($merchant->mode->checkoutUrl(), $fields);
     }
 
     /**

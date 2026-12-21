@@ -7,12 +7,13 @@ namespace Vortos\PayHere\Gateway;
 use Vortos\PayHere\Api\PayHereApiClient;
 use Vortos\PayHere\Checkout\PayHereAmountFormatter;
 use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
-use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Enum\PayHereStatusCode;
 use Vortos\PayHere\Exception\MissingPayerDetailsException;
 use Vortos\PayHere\Exception\PayHereApiException;
 use Vortos\PayHere\Exception\PayHereException;
 use Vortos\PayHere\Exception\PayHereUnavailableException;
+use Vortos\PayHere\Merchant\PayHereMerchant;
+use Vortos\PayHere\Merchant\PayHereMerchantDirectoryInterface;
 use Vortos\Payments\Contract\GatewayInterface;
 use Vortos\Payments\Enum\CheckoutMode;
 use Vortos\Payments\Enum\PaymentEnvironment;
@@ -49,6 +50,14 @@ use Vortos\Payments\ValueObject\RefundResult;
  * discovered. It also does not report a per-transaction fee, which is why
  * reconciliation on this rail must record "could not check" rather than a zero.
  *
+ * ── Several merchant accounts ─────────────────────────────────────────────
+ * A charge is opened on the account its request names (`ChargeRequest::$account`,
+ * a PayHere merchant id), or on the platform's own when it names none, and the
+ * result names the account it was opened on. A refund goes to the account its
+ * request names in the same way. An account the directory does not hold is
+ * refused rather than replaced with the default: money meant for one account
+ * must never be collected into another.
+ *
  * ── No outbound call at checkout ──────────────────────────────────────────
  * PayHere's hosted checkout is a signed form the payer's own browser posts, so
  * `createCharge()` builds and signs — it never leaves the process. This rail
@@ -69,10 +78,9 @@ final class PayHereGateway implements GatewayInterface
     private const SUPPORTED_CURRENCIES = ['LKR', 'USD', 'GBP', 'EUR', 'AUD'];
 
     public function __construct(
-        private readonly PayHereCheckoutBuilder $checkout,
-        private readonly PayHereApiClient       $api,
-        /** Which merchant account this gateway talks to; every charge it opens belongs to it. */
-        private readonly PayHereMode            $mode,
+        private readonly PayHereCheckoutBuilder            $checkout,
+        private readonly PayHereApiClient                  $api,
+        private readonly PayHereMerchantDirectoryInterface $merchants,
     ) {}
 
     public function id(): string
@@ -92,7 +100,9 @@ final class PayHereGateway implements GatewayInterface
             // PayHere nets its cut at settlement and publishes nothing per
             // transaction. Reconciliation must say so rather than book a zero.
             reportsPerTransactionFee:   false,
-            supportsRefunds:            $this->api->isConfigured(),
+            // The platform's own account. Another account answers for itself:
+            // refund() refuses one whose merchant-API app is not connected.
+            supportsRefunds:            $this->merchants->default()->hasApiCredentials(),
             supportedCurrencies:        self::SUPPORTED_CURRENCIES,
             settlementCurrency:         'LKR',
             // Null on purpose, and load-bearing. This rail converts nothing: a
@@ -111,8 +121,17 @@ final class PayHereGateway implements GatewayInterface
             throw CurrencyNotSupportedException::forRail(self::ID, $currency, $this->capabilities());
         }
 
+        $merchant = $this->merchantFor($request->account);
+        if ($merchant === null) {
+            throw new ChargeRejectedException(
+                'The PayHere account this charge is for is not connected.',
+                self::ID,
+                'merchant_account_unknown',
+            );
+        }
+
         try {
-            $instruction = $this->checkout->build($request);
+            $instruction = $this->checkout->build($request, $merchant);
         } catch (MissingPayerDetailsException $e) {
             // The payer's own form is missing something PayHere insists on.
             // Terminal: retrying sends them to the same refusal.
@@ -130,17 +149,20 @@ final class PayHereGateway implements GatewayInterface
             gatewayReference: $request->reference,
             total:            $request->total,
             checkout:         $instruction,
-            environment:      $this->mode->isLive() ? PaymentEnvironment::Live : PaymentEnvironment::Test,
+            environment:      $merchant->mode->isLive() ? PaymentEnvironment::Live : PaymentEnvironment::Test,
+            account:          $merchant->merchantId,
         );
     }
 
     /**
+     * Reads from the platform's own account; the contract names no account to read from.
+     *
      * @param string $gatewayReference Our order id, or PayHere's payment id.
      */
     public function fetchTransaction(string $gatewayReference): GatewayTransaction
     {
         try {
-            $payments = $this->api->searchPaymentsByOrderId($gatewayReference);
+            $payments = $this->api->searchPaymentsByOrderId($this->merchants->default(), $gatewayReference);
         } catch (PayHereUnavailableException $e) {
             throw GatewayUnavailableException::for(self::ID, $e->getMessage(), $e);
         } catch (PayHereApiException $e) {
@@ -176,7 +198,12 @@ final class PayHereGateway implements GatewayInterface
 
     public function refund(RefundRequest $request): RefundResult
     {
-        if (!$this->api->isConfigured()) {
+        $merchant = $this->merchantFor($request->account);
+        if ($merchant === null) {
+            throw new RefundNotSupportedException('The PayHere account this payment was taken on is not connected.');
+        }
+
+        if (!$merchant->hasApiCredentials()) {
             throw RefundNotSupportedException::byRail(self::ID);
         }
 
@@ -186,6 +213,7 @@ final class PayHereGateway implements GatewayInterface
 
         try {
             $response = $this->api->refund(
+                merchant:        $merchant,
                 paymentId:       $request->gatewayReference,
                 formattedAmount: $formatted,
                 reason:          $request->reason,
@@ -206,6 +234,12 @@ final class PayHereGateway implements GatewayInterface
             amount:                 $request->amount,
             isImmediate:            false,
         );
+    }
+
+    /** The account a request names, or the platform's own when it names none; null when it is not held. */
+    private function merchantFor(?string $account): ?PayHereMerchant
+    {
+        return $account === null ? $this->merchants->default() : $this->merchants->find($account);
     }
 
     /**

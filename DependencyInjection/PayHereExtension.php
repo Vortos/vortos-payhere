@@ -15,7 +15,6 @@ use Symfony\Component\DependencyInjection\Extension\Extension;
 use Symfony\Component\DependencyInjection\Reference;
 use Vortos\PayHere\Api\PayHereApiClient;
 use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
-use Vortos\PayHere\Checkout\PayHereSigner;
 use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Failover\PayHereCircuitBreaker;
 use Vortos\PayHere\Gateway\PayHereGateway;
@@ -23,6 +22,9 @@ use Vortos\PayHere\Inbox\PayHereInboxWorker;
 use Vortos\PayHere\Inbox\PayHereIpnHandlerInterface;
 use Vortos\PayHere\Inbox\PayHereInboxWriter;
 use Vortos\PayHere\Inbox\PayHereInboxWriterInterface;
+use Vortos\PayHere\Merchant\ConfiguredMerchantDirectory;
+use Vortos\PayHere\Merchant\PayHereMerchant;
+use Vortos\PayHere\Merchant\PayHereMerchantDirectoryInterface;
 use Vortos\PayHere\Webhook\PayHereIpnController;
 use Vortos\PayHere\Webhook\PayHereIpnVerifier;
 
@@ -78,26 +80,36 @@ final class PayHereExtension extends Extension
 
         $mode = PayHereMode::from($resolved['mode']);
 
-        $container->register(PayHereSigner::class, PayHereSigner::class)
-            ->setArgument('$merchantSecret', $resolved['merchant_secret'])
+        // The platform's own account, from configuration. An application that lets sellers use
+        // their own PayHere accounts aliases PayHereMerchantDirectoryInterface to a directory of
+        // its own, which adds theirs; everything below asks the interface, never this service.
+        $container->register('vortos_payhere.configured_merchant', PayHereMerchant::class)
+            ->setArguments([
+                '$merchantId'     => $resolved['merchant_id'],
+                '$merchantSecret' => $resolved['merchant_secret'],
+                '$mode'           => $mode,
+                '$appId'          => $resolved['app_id'],
+                '$appSecret'      => $resolved['app_secret'],
+            ])
             ->setShared(true)
             ->setPublic(false);
 
+        $container->register(ConfiguredMerchantDirectory::class, ConfiguredMerchantDirectory::class)
+            ->setArgument('$merchant', new Reference('vortos_payhere.configured_merchant'))
+            ->setShared(true)
+            ->setPublic(false);
+
+        if (!$container->hasAlias(PayHereMerchantDirectoryInterface::class)) {
+            $container->setAlias(PayHereMerchantDirectoryInterface::class, ConfiguredMerchantDirectory::class)->setPublic(false);
+        }
+
         $container->register(PayHereCheckoutBuilder::class, PayHereCheckoutBuilder::class)
-            ->setArguments([
-                '$mode'       => $mode,
-                '$merchantId' => $resolved['merchant_id'],
-                '$signer'     => new Reference(PayHereSigner::class),
-                '$notifyUrl'  => $resolved['notify_url'],
-            ])
+            ->setArgument('$notifyUrl', $resolved['notify_url'])
             ->setShared(true)
             ->setPublic(false);
 
         $container->register(PayHereIpnVerifier::class, PayHereIpnVerifier::class)
-            ->setArguments([
-                '$signer'     => new Reference(PayHereSigner::class),
-                '$merchantId' => $resolved['merchant_id'],
-            ])
+            ->setArgument('$merchants', new Reference(PayHereMerchantDirectoryInterface::class))
             ->setShared(true)
             ->setPublic(false);
 
@@ -114,9 +126,6 @@ final class PayHereExtension extends Extension
                 '$http'      => new Reference(ClientInterface::class),
                 '$requests'  => new Reference(RequestFactoryInterface::class),
                 '$streams'   => new Reference(StreamFactoryInterface::class),
-                '$mode'      => $mode,
-                '$appId'     => $resolved['app_id'],
-                '$appSecret' => $resolved['app_secret'],
                 '$breaker'   => new Reference(PayHereCircuitBreaker::class),
             ])
             ->setShared(true)
@@ -124,9 +133,9 @@ final class PayHereExtension extends Extension
 
         $container->register(PayHereGateway::class, PayHereGateway::class)
             ->setArguments([
-                '$checkout' => new Reference(PayHereCheckoutBuilder::class),
-                '$api'      => new Reference(PayHereApiClient::class),
-                '$mode'     => $mode,
+                '$checkout'  => new Reference(PayHereCheckoutBuilder::class),
+                '$api'       => new Reference(PayHereApiClient::class),
+                '$merchants' => new Reference(PayHereMerchantDirectoryInterface::class),
             ])
             ->setShared(true)
             ->setPublic(false);

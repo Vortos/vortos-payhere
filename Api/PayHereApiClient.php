@@ -8,10 +8,10 @@ use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\StreamFactoryInterface;
-use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Exception\PayHereApiException;
 use Vortos\PayHere\Exception\PayHereUnavailableException;
 use Vortos\PayHere\Failover\PayHereCircuitBreaker;
+use Vortos\PayHere\Merchant\PayHereMerchant;
 
 /**
  * PayHere's merchant API — OAuth token, payment retrieval, refunds.
@@ -23,6 +23,11 @@ use Vortos\PayHere\Failover\PayHereCircuitBreaker;
  * it just cannot read or refund them, which is why the gateway degrades
  * explicitly rather than failing at boot.
  *
+ * ── Several merchant accounts ─────────────────────────────────────────────
+ * Every call names the account it is for, and is sent to that account's host
+ * with that account's app credentials. Tokens are held per account, so one
+ * account's token can never authorise a call for another.
+ *
  * ── Token handling ────────────────────────────────────────────────────────
  * The token is short-lived and cached only for the life of this object, never
  * on a property that outlives a request in a long-lived worker beyond its own
@@ -31,33 +36,28 @@ use Vortos\PayHere\Failover\PayHereCircuitBreaker;
  */
 final class PayHereApiClient
 {
-    private ?string $token        = null;
-    private float   $tokenExpires = 0.0;
+    /** How many accounts' tokens are held at once; the oldest is dropped past this. */
+    private const MAX_TOKENS = 64;
+
+    /** @var array<string, array{token: string, expires: float}> by a hash of the account and its app credentials */
+    private array $tokens = [];
 
     public function __construct(
         private readonly ClientInterface         $http,
         private readonly RequestFactoryInterface $requests,
         private readonly StreamFactoryInterface  $streams,
-        private readonly PayHereMode             $mode,
-        #[\SensitiveParameter] private readonly string $appId,
-        #[\SensitiveParameter] private readonly string $appSecret,
         private readonly PayHereCircuitBreaker   $breaker,
     ) {}
-
-    /** Whether merchant-API credentials were configured at all. */
-    public function isConfigured(): bool
-    {
-        return trim($this->appId) !== '' && trim($this->appSecret) !== '';
-    }
 
     /**
      * The payments recorded against one of our order ids.
      *
      * @return array<int, array<string, mixed>>
      */
-    public function searchPaymentsByOrderId(string $orderId): array
+    public function searchPaymentsByOrderId(PayHereMerchant $merchant, string $orderId): array
     {
         $response = $this->send(
+            $merchant,
             'GET',
             '/merchant/v1/payment/search?order_id=' . rawurlencode($orderId),
         );
@@ -70,7 +70,7 @@ final class PayHereApiClient
     /**
      * @return array<string, mixed>
      */
-    public function refund(string $paymentId, ?string $formattedAmount, string $reason): array
+    public function refund(PayHereMerchant $merchant, string $paymentId, ?string $formattedAmount, string $reason): array
     {
         $body = ['payment_id' => $paymentId, 'description' => $reason];
 
@@ -82,18 +82,18 @@ final class PayHereApiClient
             $body['amount'] = $formattedAmount;
         }
 
-        return $this->send('POST', '/merchant/v1/payment/refund', $body);
+        return $this->send($merchant, 'POST', '/merchant/v1/payment/refund', $body);
     }
 
     /**
      * @param array<string, mixed>|null $body
      * @return array<string, mixed>
      */
-    private function send(string $method, string $path, ?array $body = null): array
+    private function send(PayHereMerchant $merchant, string $method, string $path, ?array $body = null): array
     {
-        if (!$this->isConfigured()) {
+        if (!$merchant->hasApiCredentials()) {
             throw new PayHereApiException(
-                'PayHere merchant API credentials are not configured; retrieval and refunds are unavailable on this deployment.'
+                'This PayHere account has no merchant-API app; it cannot be read or refunded from here.'
             );
         }
 
@@ -103,8 +103,8 @@ final class PayHereApiClient
 
         try {
             $request = $this->requests
-                ->createRequest($method, $this->mode->apiBaseUrl() . $path)
-                ->withHeader('Authorization', 'Bearer ' . $this->token())
+                ->createRequest($method, $merchant->mode->apiBaseUrl() . $path)
+                ->withHeader('Authorization', 'Bearer ' . $this->token($merchant))
                 ->withHeader('Accept', 'application/json');
 
             if ($body !== null) {
@@ -151,16 +151,36 @@ final class PayHereApiClient
         return $decoded;
     }
 
-    private function token(): string
+    /**
+     * Proves the account's merchant-API app credentials work, by asking PayHere for a token with them.
+     *
+     * For checking credentials when they are entered, before anything depends on them.
+     *
+     * @throws PayHereApiException         when PayHere refuses them
+     * @throws PayHereUnavailableException when PayHere could not be reached; nothing is known
+     */
+    public function verifyCredentials(PayHereMerchant $merchant): void
     {
-        if ($this->token !== null && microtime(true) < $this->tokenExpires) {
-            return $this->token;
+        if (!$merchant->hasApiCredentials()) {
+            throw new PayHereApiException('This PayHere account has no merchant-API app to check.');
+        }
+
+        unset($this->tokens[$this->tokenKey($merchant)]);
+        $this->token($merchant);
+    }
+
+    private function token(PayHereMerchant $merchant): string
+    {
+        $key    = $this->tokenKey($merchant);
+        $cached = $this->tokens[$key] ?? null;
+        if ($cached !== null && microtime(true) < $cached['expires']) {
+            return $cached['token'];
         }
 
         try {
             $request = $this->requests
-                ->createRequest('POST', $this->mode->apiBaseUrl() . '/merchant/v1/oauth/token')
-                ->withHeader('Authorization', 'Basic ' . base64_encode($this->appId . ':' . $this->appSecret))
+                ->createRequest('POST', $merchant->mode->apiBaseUrl() . '/merchant/v1/oauth/token')
+                ->withHeader('Authorization', 'Basic ' . base64_encode($merchant->appId() . ':' . $merchant->appSecret()))
                 ->withHeader('Content-Type', 'application/x-www-form-urlencoded')
                 ->withHeader('Accept', 'application/json')
                 ->withBody($this->streams->createStream('grant_type=client_credentials'));
@@ -172,6 +192,13 @@ final class PayHereApiClient
             throw new PayHereUnavailableException('Could not reach PayHere to authenticate: ' . $e->getMessage(), 0, $e);
         }
 
+        if ($response->getStatusCode() >= 500) {
+            // PayHere failed, not the credentials: unknown, never reported as a refusal.
+            $this->breaker->recordFailure();
+
+            throw new PayHereUnavailableException(sprintf('PayHere returned %d while authenticating.', $response->getStatusCode()));
+        }
+
         $decoded = json_decode((string) $response->getBody(), associative: true);
         $token   = is_array($decoded) ? ($decoded['access_token'] ?? null) : null;
 
@@ -181,11 +208,22 @@ final class PayHereApiClient
 
         $lifetime = is_numeric($decoded['expires_in'] ?? null) ? (int) $decoded['expires_in'] : 600;
 
+        if (count($this->tokens) >= self::MAX_TOKENS) {
+            unset($this->tokens[array_key_first($this->tokens)]);
+        }
         // Expire early on purpose. A token used in the last seconds of its life
         // arrives expired often enough to be a recurring, unexplained 401.
-        $this->tokenExpires = microtime(true) + max(30, $lifetime - 60);
-        $this->token        = $token;
+        $this->tokens[$key] = ['token' => $token, 'expires' => microtime(true) + max(30, $lifetime - 60)];
 
         return $token;
+    }
+
+    /**
+     * Keyed on the credentials themselves, hashed, so replacing an account's app credentials never
+     * reuses the old ones' token, and the cache holds no secret in its keys.
+     */
+    private function tokenKey(PayHereMerchant $merchant): string
+    {
+        return hash('sha256', $merchant->mode->value . "\0" . $merchant->merchantId . "\0" . $merchant->appId() . "\0" . $merchant->appSecret());
     }
 }

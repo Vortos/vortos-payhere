@@ -131,6 +131,8 @@ final readonly class PayHereIpnEvent
             // PayHere does not timestamp its notifications.
             occurredAt:           $receivedAt,
             message:              $this->statusMessage,
+            // Verified against this merchant's own secret; see PayHereIpnVerifier.
+            account:              $this->merchantId,
         );
     }
 

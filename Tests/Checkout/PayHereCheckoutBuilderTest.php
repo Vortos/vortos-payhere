@@ -9,6 +9,7 @@ use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
 use Vortos\PayHere\Checkout\PayHereSigner;
 use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Exception\MissingPayerDetailsException;
+use Vortos\PayHere\Merchant\PayHereMerchant;
 use Vortos\Payments\Enum\CheckoutMode;
 use Vortos\Payments\ValueObject\ChargeLine;
 use Vortos\Payments\ValueObject\ChargeRequest;
@@ -29,7 +30,7 @@ final class PayHereCheckoutBuilderTest extends TestCase
      */
     public function testAnLkrChargeIsPostedInLkrAtTheExactPublishedAmount(): void
     {
-        $instruction = $this->builder()->build($this->charge());
+        $instruction = $this->builder()->build($this->charge(), $this->merchant());
 
         self::assertSame(CheckoutMode::Redirect, $instruction->mode);
         self::assertSame('https://sandbox.payhere.lk/pay/checkout', $instruction->actionUrl);
@@ -39,7 +40,7 @@ final class PayHereCheckoutBuilderTest extends TestCase
 
     public function testTheHashCoversTheFormattedAmountString(): void
     {
-        $fields = $this->builder()->build($this->charge())->fields;
+        $fields = $this->builder()->build($this->charge(), $this->merchant())->fields;
 
         $expected = (new PayHereSigner(self::SECRET))->checkoutHash(
             self::MERCHANT_ID,
@@ -53,7 +54,7 @@ final class PayHereCheckoutBuilderTest extends TestCase
 
     public function testTheNotifyUrlIsDeploymentConfigurationNotCallerInput(): void
     {
-        $fields = $this->builder()->build($this->charge())->fields;
+        $fields = $this->builder()->build($this->charge(), $this->merchant())->fields;
 
         self::assertSame('https://api.example.com/webhooks/payhere', $fields['notify_url']);
     }
@@ -73,7 +74,7 @@ final class PayHereCheckoutBuilderTest extends TestCase
                 payer:     new PayerDetails('payer@example.com', firstName: 'Nimal'),
                 returnUrl: 'https://app.example.com/pay/complete',
                 cancelUrl: 'https://app.example.com/pay/cancelled',
-            ));
+            ), $this->merchant());
 
             self::fail('Expected the checkout to be refused.');
         } catch (MissingPayerDetailsException $e) {
@@ -93,7 +94,7 @@ final class PayHereCheckoutBuilderTest extends TestCase
             total:     Money::fromMinor(600_000, 'LKR'),
             lines:     [new ChargeLine('Tournament registration', Money::fromMinor(600_000, 'LKR'))],
             payer:     $this->payer(),
-        ));
+        ), $this->merchant());
     }
 
     public function testCustomSlotsCarryCallerMetadata(): void
@@ -106,7 +107,7 @@ final class PayHereCheckoutBuilderTest extends TestCase
             returnUrl: 'https://app.example.com/pay/complete',
             cancelUrl: 'https://app.example.com/pay/cancelled',
             metadata:  ['custom_1' => 'ent-9'],
-        ))->fields;
+        ), $this->merchant())->fields;
 
         self::assertSame('ent-9', $fields['custom_1']);
     }
@@ -116,21 +117,37 @@ final class PayHereCheckoutBuilderTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
 
-        new PayHereCheckoutBuilder(
-            mode:       PayHereMode::Sandbox,
-            merchantId: self::MERCHANT_ID,
-            signer:     new PayHereSigner(self::SECRET),
-            notifyUrl:  'http://localhost:8000/webhooks/payhere',
-        );
+        new PayHereCheckoutBuilder(notifyUrl: 'http://localhost:8000/webhooks/payhere');
     }
 
     private function builder(): PayHereCheckoutBuilder
     {
-        return new PayHereCheckoutBuilder(
-            mode:       PayHereMode::Sandbox,
-            merchantId: self::MERCHANT_ID,
-            signer:     new PayHereSigner(self::SECRET),
-            notifyUrl:  'https://api.example.com/webhooks/payhere',
+        return new PayHereCheckoutBuilder(notifyUrl: 'https://api.example.com/webhooks/payhere');
+    }
+
+    private function merchant(): PayHereMerchant
+    {
+        return new PayHereMerchant(self::MERCHANT_ID, self::SECRET, PayHereMode::Sandbox);
+    }
+
+    /**
+     * A seller's own account: its id goes on the form, its secret signs the hash, its mode picks the
+     * host. Nothing of the platform's account is on a checkout for another one.
+     */
+    public function testACheckoutOnAnotherAccountIsThatAccountsThroughout(): void
+    {
+        $own         = new PayHereMerchant('1300001', 'c2VsbGVyLW93bi1zZWNyZXQ', PayHereMode::Live);
+        $instruction = $this->builder()->build($this->charge(), $own);
+
+        self::assertSame('https://www.payhere.lk/pay/checkout', $instruction->actionUrl);
+        self::assertSame('1300001', $instruction->fields['merchant_id']);
+        self::assertSame(
+            (new PayHereSigner('c2VsbGVyLW93bi1zZWNyZXQ'))->checkoutHash('1300001', 'reg-1', '6000.00', 'LKR'),
+            $instruction->fields['hash'],
+        );
+        self::assertNotSame(
+            (new PayHereSigner(self::SECRET))->checkoutHash('1300001', 'reg-1', '6000.00', 'LKR'),
+            $instruction->fields['hash'],
         );
     }
 

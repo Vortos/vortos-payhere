@@ -11,6 +11,8 @@ use Vortos\PayHere\Checkout\PayHereSigner;
 use Vortos\PayHere\Enum\PayHereMode;
 use Vortos\PayHere\Failover\PayHereCircuitBreaker;
 use Vortos\PayHere\Gateway\PayHereGateway;
+use Vortos\PayHere\Merchant\ConfiguredMerchantDirectory;
+use Vortos\PayHere\Merchant\PayHereMerchant;
 use Vortos\PayHere\Tests\Fake\FakeHttpClient;
 use Vortos\PayHere\Tests\Fake\FakeMessageFactory;
 use Vortos\PayHere\Webhook\PayHereIpnVerifier;
@@ -47,22 +49,21 @@ final class PayHereGatewayConformanceTest extends GatewayConformanceTestCase
         $factory = new FakeMessageFactory();
 
         return new PayHereGateway(
-            checkout: new PayHereCheckoutBuilder(
-                mode:       PayHereMode::Sandbox,
-                merchantId: self::MERCHANT_ID,
-                signer:     new PayHereSigner(self::SECRET),
-                notifyUrl:  'https://api.example.com/webhooks/payhere',
+            checkout:  new PayHereCheckoutBuilder(notifyUrl: 'https://api.example.com/webhooks/payhere'),
+            api:       new PayHereApiClient(
+                http:     $http,
+                requests: $factory,
+                streams:  $factory,
+                breaker:  new PayHereCircuitBreaker(),
             ),
-            api: new PayHereApiClient(
-                http:      $http,
-                requests:  $factory,
-                streams:   $factory,
-                mode:      PayHereMode::Sandbox,
-                appId:     'app_test',
-                appSecret: 'secret_test',
-                breaker:   new PayHereCircuitBreaker(),
-            ),
-            mode: PayHereMode::Sandbox,
+            merchants: $this->directory(),
+        );
+    }
+
+    private function directory(): ConfiguredMerchantDirectory
+    {
+        return new ConfiguredMerchantDirectory(
+            new PayHereMerchant(self::MERCHANT_ID, self::SECRET, PayHereMode::Sandbox, 'app_test', 'secret_test'),
         );
     }
 
@@ -88,7 +89,7 @@ final class PayHereGatewayConformanceTest extends GatewayConformanceTestCase
 
     protected function signatureVerifier(): ?SignatureVerifierInterface
     {
-        return new PayHereIpnVerifier(new PayHereSigner(self::SECRET), self::MERCHANT_ID);
+        return new PayHereIpnVerifier($this->directory());
     }
 
     /**

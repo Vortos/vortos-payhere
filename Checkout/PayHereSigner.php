@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Vortos\PayHere\Checkout;
 
+use Vortos\PayHere\Merchant\PayHereMerchant;
+
 /**
  * PayHere's two MD5 signatures, in one place.
  *
@@ -43,6 +45,12 @@ final class PayHereSigner
                 'PayHere merchant secret is empty. Every checkout would be signed with a hash of nothing and rejected, and every notification would verify against that same nothing.'
             );
         }
+    }
+
+    /** The signer for one merchant account, with that account's secret. */
+    public static function forMerchant(PayHereMerchant $merchant): self
+    {
+        return new self($merchant->merchantSecret());
     }
 
     /** The `hash` field posted with a checkout. */

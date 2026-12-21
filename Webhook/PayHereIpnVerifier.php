@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vortos\PayHere\Webhook;
 
 use Vortos\PayHere\Checkout\PayHereSigner;
+use Vortos\PayHere\Merchant\PayHereMerchantDirectoryInterface;
 use Vortos\Payments\Contract\SignatureVerifierInterface;
 use Vortos\Payments\Exception\SignatureVerificationException;
 use Vortos\Payments\Webhook\SignedPayload;
@@ -26,6 +27,13 @@ use Vortos\Payments\Webhook\SignedPayload;
  * `payhere_currency` against the frozen pricing snapshot for that order before
  * anything is credited. Signature first, then reconciliation — neither
  * substitutes for the other.
+ *
+ * ── Several merchant accounts ─────────────────────────────────────────────
+ * The secret is the one belonging to the merchant the notification names, looked up in the
+ * {@see PayHereMerchantDirectoryInterface}; a merchant it does not know is refused. That proves
+ * which account sent it, and only that: a seller holding their own account's secret can sign
+ * anything for that account. So the verified merchant travels on with the event, and the reader
+ * must check it is the account the checkout was opened on.
  */
 final class PayHereIpnVerifier implements SignatureVerifierInterface
 {
@@ -37,8 +45,7 @@ final class PayHereIpnVerifier implements SignatureVerifierInterface
     ];
 
     public function __construct(
-        private readonly PayHereSigner $signer,
-        private readonly string        $merchantId,
+        private readonly PayHereMerchantDirectoryInterface $merchants,
     ) {}
 
     public function verify(SignedPayload $payload): void
@@ -66,16 +73,16 @@ final class PayHereIpnVerifier implements SignatureVerifierInterface
             $values[] = $value;
         }
 
-        // A notification claiming a different merchant is not ours to act on,
-        // whatever it is signed with — and our secret could not have produced
-        // that signature anyway. Rejected explicitly so the reason is legible.
-        if ($values[0] !== $this->merchantId) {
+        // A notification from a merchant we do not hold is not ours to act on,
+        // whatever it is signed with. Refused before any digest is computed.
+        $merchant = $this->merchants->find($values[0]);
+        if ($merchant === null) {
             throw SignatureVerificationException::mismatch(self::gatewayId());
         }
 
-        $expected = $this->signer->notificationSignature(...$values);
-
-        if (!$this->signer->matches($expected, $received)) {
+        $signer   = PayHereSigner::forMerchant($merchant);
+        $expected = $signer->notificationSignature(...$values);
+        if (!$signer->matches($expected, $received)) {
             throw SignatureVerificationException::mismatch(self::gatewayId());
         }
     }
