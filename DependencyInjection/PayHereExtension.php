@@ -32,6 +32,9 @@ use Vortos\PayHere\Webhook\PayHereIpnVerifier;
  * Wires PayHere.
  *
  * ── Why nothing is registered when the merchant credentials are absent ────
+ * (unless the deployment takes payments into sellers' own accounts only:
+ * `seller_accounts`, where the application's directory supplies every account)
+ *
  * Most deployments of this framework will never take a rupee. Registering a
  * signer with an empty secret would either blow up at boot for everyone, or —
  * worse — sign checkouts with the hash of an empty string, which PayHere
@@ -74,30 +77,41 @@ final class PayHereExtension extends Extension
         $container->setParameter('vortos_payhere.merchant_id', $resolved['merchant_id']);
         $container->setParameter('vortos_payhere.notify_url', $resolved['notify_url']);
 
-        if (trim((string) $resolved['merchant_id']) === '' || trim((string) $resolved['merchant_secret']) === '') {
+        $container->setParameter('vortos_payhere.seller_accounts', (bool) $resolved['seller_accounts']);
+
+        $hasOwnAccount = trim((string) $resolved['merchant_id']) !== '' && trim((string) $resolved['merchant_secret']) !== '';
+        if (!$hasOwnAccount && !$resolved['seller_accounts']) {
             return;
+        }
+
+        if ($resolved['seller_accounts'] && trim((string) $resolved['notify_url']) === '') {
+            throw new \InvalidArgumentException('PayHere for sellers\' accounts needs PAYHERE_NOTIFY_URL: notifications are the only word a payment settled.');
         }
 
         $mode = PayHereMode::from($resolved['mode']);
 
-        // The platform's own account, from configuration. An application that lets sellers use
-        // their own PayHere accounts aliases PayHereMerchantDirectoryInterface to a directory of
-        // its own, which adds theirs; everything below asks the interface, never this service.
-        $container->register('vortos_payhere.configured_merchant', PayHereMerchant::class)
-            ->setArguments([
-                '$merchantId'     => $resolved['merchant_id'],
-                '$merchantSecret' => $resolved['merchant_secret'],
-                '$mode'           => $mode,
-                '$appId'          => $resolved['app_id'],
-                '$appSecret'      => $resolved['app_secret'],
-            ])
+        // The platform's own account, from configuration, when it has one. An application that lets
+        // sellers use their own PayHere accounts aliases PayHereMerchantDirectoryInterface to a
+        // directory of its own, which adds theirs; everything below asks the interface, never this service.
+        $directory = $container->register(ConfiguredMerchantDirectory::class, ConfiguredMerchantDirectory::class)
             ->setShared(true)
             ->setPublic(false);
 
-        $container->register(ConfiguredMerchantDirectory::class, ConfiguredMerchantDirectory::class)
-            ->setArgument('$merchant', new Reference('vortos_payhere.configured_merchant'))
-            ->setShared(true)
-            ->setPublic(false);
+        if ($hasOwnAccount) {
+            $container->register('vortos_payhere.configured_merchant', PayHereMerchant::class)
+                ->setArguments([
+                    '$merchantId'     => $resolved['merchant_id'],
+                    '$merchantSecret' => $resolved['merchant_secret'],
+                    '$mode'           => $mode,
+                    '$appId'          => $resolved['app_id'],
+                    '$appSecret'      => $resolved['app_secret'],
+                ])
+                ->setShared(true)
+                ->setPublic(false);
+            $directory->setArgument('$merchant', new Reference('vortos_payhere.configured_merchant'));
+        } else {
+            $directory->setArgument('$merchant', null);
+        }
 
         if (!$container->hasAlias(PayHereMerchantDirectoryInterface::class)) {
             $container->setAlias(PayHereMerchantDirectoryInterface::class, ConfiguredMerchantDirectory::class)->setPublic(false);

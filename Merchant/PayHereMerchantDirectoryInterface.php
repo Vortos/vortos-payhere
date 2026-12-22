@@ -7,9 +7,10 @@ namespace Vortos\PayHere\Merchant;
 /**
  * The PayHere merchant accounts this application may open checkouts on and accept notifications for.
  *
- * The package's own ({@see ConfiguredMerchantDirectory}) knows the one account in the deployment's
- * configuration. An application that lets sellers use their own PayHere accounts supplies its own
- * directory, which adds theirs.
+ * The package's own ({@see ConfiguredMerchantDirectory}) knows the account in the deployment's
+ * configuration, when there is one. An application that lets sellers use their own PayHere accounts
+ * supplies its own directory, which adds theirs; such an application may have no account of its own
+ * at all (`PAYHERE_SELLER_ACCOUNTS`), and then every charge names a seller's account.
  *
  * ── The rule an implementation must keep ──────────────────────────────────
  * `find()` answers only for an account that is in use now. A notification is verified with the
@@ -18,9 +19,9 @@ namespace Vortos\PayHere\Merchant;
  */
 interface PayHereMerchantDirectoryInterface
 {
-    /** The platform's own account, from deployment configuration. */
-    public function default(): PayHereMerchant;
+    /** The deployment's own account, from configuration; null when it takes payments only into sellers' accounts. */
+    public function platform(): ?PayHereMerchant;
 
-    /** The account with this PayHere merchant id, when it is in use; the default one included. */
+    /** The account with this PayHere merchant id, when it is in use; the platform's own included. */
     public function find(string $merchantId): ?PayHereMerchant;
 }

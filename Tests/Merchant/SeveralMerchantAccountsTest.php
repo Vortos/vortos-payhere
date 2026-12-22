@@ -132,12 +132,48 @@ final class SeveralMerchantAccountsTest extends TestCase
         $api = new PayHereApiClient($this->http, new FakeMessageFactory(), new FakeMessageFactory(), new PayHereCircuitBreaker());
         $dir = $this->directory();
 
-        $api->searchPaymentsByOrderId($dir->default(), 'reg-1');
+        $api->searchPaymentsByOrderId($dir->platform(), 'reg-1');
         $api->searchPaymentsByOrderId($dir->find(self::SELLER), 'reg-2');
-        $api->searchPaymentsByOrderId($dir->default(), 'reg-3');
+        $api->searchPaymentsByOrderId($dir->platform(), 'reg-3');
 
         $tokenCalls = array_values(array_filter($this->http->sent, static fn ($r): bool => str_contains($r->getUri()->getPath(), '/oauth/token')));
         self::assertCount(2, $tokenCalls);
+    }
+
+    /** A deployment that takes payments only into sellers' accounts: nothing defaults to an account of its own. */
+    public function testWithNoAccountOfItsOwnAChargeNamingNoAccountIsRefused(): void
+    {
+        $gateway = $this->gateway(self::directoryOf(null, new PayHereMerchant(self::SELLER, self::SELLER_SECRET, PayHereMode::Live)));
+
+        try {
+            $gateway->createCharge($this->charge(null));
+            self::fail('A charge naming no account was opened on a deployment with no account of its own.');
+        } catch (ChargeRejectedException $e) {
+            self::assertSame('merchant_account_unknown', $e->gatewayCode);
+        }
+
+        self::assertSame(self::SELLER, $gateway->createCharge($this->charge(self::SELLER))->account);
+        self::assertFalse($gateway->capabilities()->supportsRefunds, 'Refunds from the platform\'s own account, which it does not have.');
+    }
+
+    public function testWithNoAccountOfItsOwnNothingIsReadFromOne(): void
+    {
+        $gateway = $this->gateway(self::directoryOf(null, new PayHereMerchant(self::SELLER, self::SELLER_SECRET, PayHereMode::Live)));
+
+        $this->expectException(\Vortos\Payments\Exception\GatewayUnavailableException::class);
+        try {
+            $gateway->fetchTransaction('reg-1');
+        } finally {
+            self::assertSame([], $this->http->sent);
+        }
+    }
+
+    public function testTheConfiguredDirectoryWithNoAccountFindsNothing(): void
+    {
+        $directory = new \Vortos\PayHere\Merchant\ConfiguredMerchantDirectory();
+
+        self::assertNull($directory->platform());
+        self::assertNull($directory->find(self::PLATFORM));
     }
 
     public function testAMerchantsSecretsNeverShowInADump(): void
@@ -178,10 +214,15 @@ final class SeveralMerchantAccountsTest extends TestCase
             ? new PayHereMerchant(self::SELLER, self::SELLER_SECRET, PayHereMode::Live, 'seller_app', 'seller_app_secret')
             : new PayHereMerchant(self::SELLER, self::SELLER_SECRET, PayHereMode::Live);
 
-        return new class ($platform, $seller) implements PayHereMerchantDirectoryInterface {
-            public function __construct(private PayHereMerchant $platform, private PayHereMerchant $seller) {}
+        return self::directoryOf($platform, $seller);
+    }
 
-            public function default(): PayHereMerchant
+    private static function directoryOf(?PayHereMerchant $platform, PayHereMerchant $seller): PayHereMerchantDirectoryInterface
+    {
+        return new class ($platform, $seller) implements PayHereMerchantDirectoryInterface {
+            public function __construct(private ?PayHereMerchant $platform, private PayHereMerchant $seller) {}
+
+            public function platform(): ?PayHereMerchant
             {
                 return $this->platform;
             }
@@ -189,9 +230,9 @@ final class SeveralMerchantAccountsTest extends TestCase
             public function find(string $merchantId): ?PayHereMerchant
             {
                 return match ($merchantId) {
-                    $this->platform->merchantId => $this->platform,
-                    $this->seller->merchantId   => $this->seller,
-                    default                     => null,
+                    $this->platform?->merchantId => $this->platform,
+                    $this->seller->merchantId    => $this->seller,
+                    default                      => null,
                 };
             }
         };

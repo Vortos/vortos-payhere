@@ -100,9 +100,10 @@ final class PayHereGateway implements GatewayInterface
             // PayHere nets its cut at settlement and publishes nothing per
             // transaction. Reconciliation must say so rather than book a zero.
             reportsPerTransactionFee:   false,
-            // The platform's own account. Another account answers for itself:
-            // refund() refuses one whose merchant-API app is not connected.
-            supportsRefunds:            $this->merchants->default()->hasApiCredentials(),
+            // The platform's own account; false when there is none. A seller's
+            // account answers for itself: refund() refuses one whose
+            // merchant-API app is not connected.
+            supportsRefunds:            $this->merchants->platform()?->hasApiCredentials() ?? false,
             supportedCurrencies:        self::SUPPORTED_CURRENCIES,
             settlementCurrency:         'LKR',
             // Null on purpose, and load-bearing. This rail converts nothing: a
@@ -155,14 +156,17 @@ final class PayHereGateway implements GatewayInterface
     }
 
     /**
-     * Reads from the platform's own account; the contract names no account to read from.
+     * Reads from the platform's own account; the contract names no account to read from, so a
+     * deployment with none (sellers' accounts only) cannot read one here.
      *
      * @param string $gatewayReference Our order id, or PayHere's payment id.
      */
     public function fetchTransaction(string $gatewayReference): GatewayTransaction
     {
         try {
-            $payments = $this->api->searchPaymentsByOrderId($this->merchants->default(), $gatewayReference);
+            $platform = $this->merchants->platform()
+                ?? throw GatewayUnavailableException::for(self::ID, 'This deployment has no PayHere account of its own to read a payment from.');
+            $payments = $this->api->searchPaymentsByOrderId($platform, $gatewayReference);
         } catch (PayHereUnavailableException $e) {
             throw GatewayUnavailableException::for(self::ID, $e->getMessage(), $e);
         } catch (PayHereApiException $e) {
@@ -239,7 +243,7 @@ final class PayHereGateway implements GatewayInterface
     /** The account a request names, or the platform's own when it names none; null when it is not held. */
     private function merchantFor(?string $account): ?PayHereMerchant
     {
-        return $account === null ? $this->merchants->default() : $this->merchants->find($account);
+        return $account === null ? $this->merchants->platform() : $this->merchants->find($account);
     }
 
     /**

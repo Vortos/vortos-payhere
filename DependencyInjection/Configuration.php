@@ -21,6 +21,7 @@ final class Configuration implements ConfigurationInterface
             ->scalarNode('app_id')->defaultValue('')->end()
             ->scalarNode('app_secret')->defaultValue('')->end()
             ->scalarNode('notify_url')->defaultValue('')->end()
+            ->booleanNode('seller_accounts')->defaultFalse()->end()
             ->scalarNode('inbox_table')->defaultValue('payhere_ipn_inbox')->end()
             ->arrayNode('circuit_breaker')
                 ->addDefaultsIfNotSet()

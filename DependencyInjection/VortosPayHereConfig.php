@@ -25,6 +25,7 @@ final class VortosPayHereConfig
     private string $appId;
     private string $appSecret;
     private string $notifyUrl;
+    private bool   $sellerAccounts;
     private string $inboxTable;
     private int    $circuitBreakerFailureThreshold;
     private int    $circuitBreakerResetTimeoutSeconds;
@@ -40,6 +41,10 @@ final class VortosPayHereConfig
         // Must be absolute and publicly reachable — PayHere posts to it from
         // its own servers, so it can never be a localhost or relative path.
         $this->notifyUrl      = $_ENV['PAYHERE_NOTIFY_URL'] ?? '';
+
+        // Payments go only into sellers' own accounts, which the application's directory supplies:
+        // the rail is wired with no account of the deployment's own.
+        $this->sellerAccounts = filter_var($_ENV['PAYHERE_SELLER_ACCOUNTS'] ?? false, FILTER_VALIDATE_BOOL);
 
         $this->inboxTable                        = 'payhere_ipn_inbox';
         $this->circuitBreakerFailureThreshold    = 5;
@@ -82,6 +87,14 @@ final class VortosPayHereConfig
         return $this;
     }
 
+    /** Wire the rail for sellers' own accounts, with or without an account of the deployment's own. */
+    public function sellerAccounts(bool $enabled = true): static
+    {
+        $this->sellerAccounts = $enabled;
+
+        return $this;
+    }
+
     public function inboxTable(string $table): static
     {
         $this->inboxTable = $table;
@@ -107,6 +120,7 @@ final class VortosPayHereConfig
             'app_id'          => $this->appId,
             'app_secret'      => $this->appSecret,
             'notify_url'      => $this->notifyUrl,
+            'seller_accounts' => $this->sellerAccounts,
             'inbox_table'     => $this->inboxTable,
             'circuit_breaker' => [
                 'failure_threshold'    => $this->circuitBreakerFailureThreshold,
