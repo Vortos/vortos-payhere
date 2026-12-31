@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Vortos\PayHere\Tests\Merchant;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Vortos\PayHere\Api\PayHereApiClient;
 use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
@@ -111,6 +112,25 @@ final class SeveralMerchantAccountsTest extends TestCase
         self::assertSame('www.payhere.lk', $token->getUri()->getHost());
         self::assertSame('Basic ' . base64_encode('seller_app:seller_app_secret'), $token->getHeaderLine('Authorization'));
         self::assertStringContainsString('/payment/refund', $this->http->sent[1]->getUri()->getPath());
+    }
+
+    /** @return iterable<string, array{int, string}> as PayHere documents them */
+    public static function refusedRefunds(): iterable
+    {
+        yield 'could not start'  => [0, 'Error initiating the refund'];
+        yield 'failed'           => [-1, 'Error processing refund'];
+        yield 'not authorised'   => [-2, 'Authentication error'];
+    }
+
+    /** PayHere says so in the body, whatever the HTTP status: money that did not move is never reported as sent back. */
+    #[DataProvider('refusedRefunds')]
+    public function testARefundPayHereDidNotMakeIsRefused(int $status, string $message): void
+    {
+        $this->http->willRespond('/payment/refund', 200, ['status' => $status, 'msg' => $message, 'data' => null]);
+
+        $this->expectException(RefundNotSupportedException::class);
+        $this->expectExceptionMessage($message);
+        $this->gateway()->refund(new RefundRequest('320027039', null, 'Withdrawn', 'key-1', self::SELLER));
     }
 
     public function testARefundOnAnAccountWithoutAnAppIsRefusedNotSentElsewhere(): void

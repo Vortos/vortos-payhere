@@ -7,6 +7,7 @@ namespace Vortos\PayHere\Gateway;
 use Vortos\PayHere\Api\PayHereApiClient;
 use Vortos\PayHere\Checkout\PayHereAmountFormatter;
 use Vortos\PayHere\Checkout\PayHereCheckoutBuilder;
+use Vortos\PayHere\Enum\PayHerePaymentStatus;
 use Vortos\PayHere\Enum\PayHereStatusCode;
 use Vortos\PayHere\Exception\MissingPayerDetailsException;
 use Vortos\PayHere\Exception\PayHereApiException;
@@ -269,37 +270,54 @@ final class PayHereGateway implements GatewayInterface
         );
     }
 
-    /** @param array<string, mixed> $payment */
+    /**
+     * The payment search answers in words ({@see PayHerePaymentStatus}); a notification answers in
+     * numbers ({@see PayHereStatusCode}). Both are read. Anything else is refused, never guessed.
+     *
+     * @param array<string, mixed> $payment
+     */
     private function mapStatus(array $payment): TransactionStatus
     {
-        $raw = $payment['status_code'] ?? $payment['status'] ?? null;
+        $raw    = $payment['status_code'] ?? $payment['status'] ?? null;
+        $status = match (true) {
+            is_numeric($raw) => PayHereStatusCode::tryFrom((int) $raw),
+            is_string($raw)  => PayHerePaymentStatus::tryFrom($raw),
+            default          => null,
+        };
 
-        if (!is_numeric($raw)) {
+        if ($status === null) {
             throw new PayHereException(sprintf(
-                'PayHere returned a payment with no usable status (%s); refusing to guess whether it settled.',
+                'PayHere returned a payment with a status we do not know (%s); refusing to guess whether it settled.',
                 var_export($raw, true),
             ));
         }
 
-        $code = PayHereStatusCode::tryFrom((int) $raw);
-
-        if ($code === null) {
-            throw new PayHereException(sprintf('Unrecognised PayHere status_code "%s".', $raw));
-        }
-
-        return $code->toTransactionStatus();
+        return $status->toTransactionStatus();
     }
 
-    /** Parses PayHere's decimal amount string into minor units without a float. */
+    /**
+     * PayHere's amount in minor units, never by float arithmetic. The payment search sends a JSON
+     * number, so an amount with cents arrives as a float: it is written out at the currency's own
+     * precision, and refused when that is not the same number.
+     */
     private function minorUnits(mixed $amount, string $currency): int
     {
+        $exponent = Money::zero($currency)->currency->exponent();
+
+        if (is_float($amount)) {
+            $written = number_format($amount, $exponent, '.', '');
+            if ((float) $written !== $amount) {
+                throw new PayHereException(sprintf('PayHere returned "%s", which is finer than %s allows.', $amount, $currency));
+            }
+            $amount = $written;
+        }
+
         $decimal = is_string($amount) || is_int($amount) ? trim((string) $amount) : '';
 
         if (preg_match('/^\d+(\.\d+)?$/', $decimal) !== 1) {
             throw new PayHereException(sprintf('PayHere returned an unparseable amount "%s".', $decimal));
         }
 
-        $exponent           = Money::zero($currency)->currency->exponent();
         [$whole, $fraction] = array_pad(explode('.', $decimal, 2), 2, '');
 
         if (strlen($fraction) > $exponent) {

@@ -7,6 +7,8 @@ namespace Vortos\PayHere\Api;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 use Vortos\PayHere\Exception\PayHereApiException;
 use Vortos\PayHere\Exception\PayHereUnavailableException;
@@ -38,6 +40,15 @@ final class PayHereApiClient
 {
     /** How many accounts' tokens are held at once; the oldest is dropped past this. */
     private const MAX_TOKENS = 64;
+
+    /**
+     * How long a call may take. PSR-18 has no word for it, and a client left without one waits as long
+     * as PayHere does, while the caller holds what it is asking about. A question is given up soon: it
+     * can be asked again. A refund is given longer, because giving up on it leaves its outcome unknown.
+     */
+    private const CONNECT_SECONDS = 4;
+    private const READ_SECONDS    = 8;
+    private const REFUND_SECONDS  = 20;
 
     /** @var array<string, array{token: string, expires: float}> by a hash of the account and its app credentials */
     private array $tokens = [];
@@ -82,7 +93,20 @@ final class PayHereApiClient
             $body['amount'] = $formattedAmount;
         }
 
-        return $this->send($merchant, 'POST', '/merchant/v1/payment/refund', $body);
+        $response = $this->send($merchant, 'POST', '/merchant/v1/payment/refund', $body);
+
+        // PayHere says a refund failed in the body (0 or below), and does not document an HTTP error
+        // for it. Read as accepted, money that never moved would be booked as paid back.
+        $status = $response['status'] ?? null;
+        if (is_numeric($status) && (int) $status !== 1) {
+            throw new PayHereApiException(sprintf(
+                '%s (PayHere code %d)',
+                is_string($response['msg'] ?? null) && $response['msg'] !== '' ? $response['msg'] : 'No reason given',
+                (int) $status,
+            ));
+        }
+
+        return $response;
     }
 
     /**
@@ -113,7 +137,7 @@ final class PayHereApiClient
                     ->withBody($this->streams->createStream(json_encode($body, JSON_THROW_ON_ERROR)));
             }
 
-            $response = $this->http->sendRequest($request);
+            $response = $this->exchange($request, $method === 'GET' ? self::READ_SECONDS : self::REFUND_SECONDS);
         } catch (ClientExceptionInterface $e) {
             // The request never reached a decision. The caller must treat the
             // outcome as unknown rather than as a failure.
@@ -169,6 +193,22 @@ final class PayHereApiClient
         $this->token($merchant);
     }
 
+    /** Guzzle is told the limits; any other client keeps the ones it was built with. */
+    private function exchange(RequestInterface $request, int $seconds): ResponseInterface
+    {
+        if (!$this->http instanceof \GuzzleHttp\ClientInterface) {
+            return $this->http->sendRequest($request);
+        }
+
+        // As Guzzle's own sendRequest() does: an error status is an answer, and a redirect is not followed.
+        return $this->http->send($request, [
+            'http_errors'     => false,
+            'allow_redirects' => false,
+            'connect_timeout' => min(self::CONNECT_SECONDS, $seconds),
+            'timeout'         => $seconds,
+        ]);
+    }
+
     private function token(PayHereMerchant $merchant): string
     {
         $key    = $this->tokenKey($merchant);
@@ -185,7 +225,7 @@ final class PayHereApiClient
                 ->withHeader('Accept', 'application/json')
                 ->withBody($this->streams->createStream('grant_type=client_credentials'));
 
-            $response = $this->http->sendRequest($request);
+            $response = $this->exchange($request, self::READ_SECONDS);
         } catch (ClientExceptionInterface $e) {
             $this->breaker->recordFailure();
 
